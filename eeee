@@ -1,0 +1,1015 @@
+<script>
+/* =====================================================================
+   第 1 部分腳本（升級版）：
+   1. 共用工具 / IndexedDB / 設定管理
+   2. SVGStudio：原生 SVG 向量裝飾庫
+   3. ImageGenEngine：Cloudflare Workers AI + Gemini + HF + 無限制多節點生圖
+   4. AIBrain v2：串接 Cloudflare 70B LLM / Gemini / Groq ＋ 完整 DM 文案/畫面分離萃取器
+   5. OCRLayoutEngine：中文 OCR 抓字與背景修補
+   ===================================================================== */
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const rand = () => Math.floor(Math.random() * 1e9);
+const hasCJK = s => /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(s);
+const blobToDataURL = b => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
+function formatTimecode(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+}
+const loadScript = (() => {
+  const cache = {};
+  return src => cache[src] || (cache[src] = new Promise((res, rej) => {
+    const el = document.createElement("script"); el.src = src; el.onload = res;
+    el.onerror = () => { delete cache[src]; el.remove(); rej(new Error("無法載入 " + src)); };
+    document.head.appendChild(el);
+  }));
+})();
+
+const dbReady = new Promise((resolve, reject) => {
+  const req = indexedDB.open("ai-unified-studio-v2", 1);
+  req.onupgradeneeded = () => { req.result.createObjectStore("kv"); };
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error);
+});
+async function idb(mode, fn) {
+  const d = await dbReady;
+  return new Promise((resolve, reject) => {
+    const tx = d.transaction("kv", mode);
+    const r = fn(tx.objectStore("kv"));
+    tx.oncomplete = () => resolve(r && r.result);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+const kvGet = k => idb("readonly", s => s.get(k));
+const kvSet = (k, v) => idb("readwrite", s => s.put(v, k));
+
+const CFG_KEY = "ai-unified-studio-cfg-v2";
+function getConfig() {
+  try {
+    return Object.assign({
+      fbUrl: "https://money-d8327-default-rtdb.firebaseio.com",
+      cfWorkerUrl: "", cfWorkerSecret: "",
+      geminiKey: "", groqKey: "", hfToken: ""
+    }, JSON.parse(localStorage.getItem(CFG_KEY) || "{}"));
+  } catch {
+    return { fbUrl: "https://money-d8327-default-rtdb.firebaseio.com", cfWorkerUrl: "", cfWorkerSecret: "", geminiKey: "", groqKey: "", hfToken: "" };
+  }
+}
+function saveConfig(cfg) { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); }
+
+$("settingsBtn").onclick = () => {
+  const c = getConfig();
+  $("cfgCfWorkerUrl").value = c.cfWorkerUrl || "";
+  $("cfgCfWorkerSecret").value = c.cfWorkerSecret || "";
+  $("cfgGeminiKey").value = c.geminiKey || "";
+  $("cfgGroqKey").value = c.groqKey || "";
+  $("cfgHfToken").value = c.hfToken || "";
+  $("cfgFbUrl").value = c.fbUrl || "";
+  $("settingsModal").style.display = "flex";
+};
+$("cfgCloseBtn").onclick = () => { $("settingsModal").style.display = "none"; };
+$("cfgSaveBtn").onclick = () => {
+  saveConfig({
+    cfWorkerUrl: $("cfgCfWorkerUrl").value.trim().replace(/\/+$/, ""),
+    cfWorkerSecret: $("cfgCfWorkerSecret").value.trim(),
+    geminiKey: $("cfgGeminiKey").value.trim(),
+    groqKey: $("cfgGroqKey").value.trim(),
+    hfToken: $("cfgHfToken").value.trim(),
+    fbUrl: $("cfgFbUrl").value.trim().replace(/\/+$/, "")
+  });
+  $("settingsModal").style.display = "none";
+  alert("設定已儲存！");
+};
+
+document.querySelectorAll(".tab").forEach(t => t.onclick = () => switchMainTab(t.dataset.tab));
+function switchMainTab(name) {
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
+  $("tab-poster").classList.toggle("hidden", name !== "poster");
+  $("tab-anim").classList.toggle("hidden", name !== "anim");
+  if (name === "poster" && typeof PosterStudio !== "undefined") requestAnimationFrame(() => PosterStudio.fit());
+  if (name === "anim" && typeof AnimStudio !== "undefined") AnimStudio.onTabShow();
+}
+
+/* =====================================================================
+   ✒️ SVGStudio（原生向量裝飾產生器）
+   ===================================================================== */
+const SVGStudio = (() => {
+  function getPreset(name, primary = "#f5c451", stroke = "#1e2d24") {
+    const map = {
+      ribbon: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 110">
+        <polygon points="10,25 70,25 55,55 70,85 10,85 30,55" fill="${primary}" stroke="${stroke}" stroke-width="4"/>
+        <polygon points="410,25 350,25 365,55 350,85 410,85 390,55" fill="${primary}" stroke="${stroke}" stroke-width="4"/>
+        <rect x="52" y="14" width="316" height="68" rx="10" fill="${primary}" stroke="${stroke}" stroke-width="4"/>
+        <rect x="62" y="24" width="296" height="48" rx="6" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-dasharray="6,4"/>
+      </svg>`,
+      badge: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+        <circle cx="100" cy="100" r="88" fill="${primary}" stroke="${stroke}" stroke-width="6"/>
+        <circle cx="100" cy="100" r="76" fill="none" stroke="${stroke}" stroke-width="2.5" stroke-dasharray="8,5"/>
+        <circle cx="100" cy="100" r="62" fill="none" stroke="${stroke}" stroke-width="2"/>
+        <polygon points="100,45 108,68 132,68 113,82 120,105 100,91 80,105 87,82 68,68 92,68" fill="${stroke}"/>
+      </svg>`,
+      divider: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 48">
+        <line x1="12" y1="24" x2="155" y2="24" stroke="${primary}" stroke-width="3.5" stroke-linecap="round"/>
+        <line x1="245" y1="24" x2="388" y2="24" stroke="${primary}" stroke-width="3.5" stroke-linecap="round"/>
+        <polygon points="200,6 226,24 200,42 174,24" fill="${primary}" stroke="${stroke}" stroke-width="3"/>
+        <circle cx="158" cy="24" r="5" fill="${primary}"/>
+        <circle cx="242" cy="24" r="5" fill="${primary}"/>
+      </svg>`,
+      corners: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 400">
+        <rect x="14" y="14" width="272" height="372" rx="10" fill="none" stroke="${primary}" stroke-width="5"/>
+        <rect x="24" y="24" width="252" height="352" rx="6" fill="none" stroke="${primary}" stroke-width="2"/>
+        <path d="M14,64 L64,14 M236,14 L286,64 M14,336 L64,386 M236,386 L286,336" stroke="${primary}" stroke-width="4"/>
+        <circle cx="34" cy="34" r="7" fill="${primary}"/><circle cx="266" cy="34" r="7" fill="${primary}"/>
+        <circle cx="34" cy="366" r="7" fill="${primary}"/><circle cx="266" cy="366" r="7" fill="${primary}"/>
+      </svg>`,
+      tent: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 180">
+        <polygon points="20,76 110,18 200,76" fill="${primary}" stroke="${stroke}" stroke-width="4"/>
+        <path d="M20,76 Q38,96 56,76 Q74,96 92,76 Q110,96 128,76 Q146,96 164,76 Q182,96 200,76" fill="${primary}" stroke="${stroke}" stroke-width="4"/>
+        <rect x="34" y="88" width="12" height="72" fill="${stroke}"/><rect x="174" y="88" width="12" height="72" fill="${stroke}"/>
+        <rect x="26" y="132" width="168" height="28" rx="4" fill="${primary}" stroke="${stroke}" stroke-width="4"/>
+      </svg>`,
+      olive: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 220">
+        <path d="M88,186 C36,162 24,96 58,44" fill="none" stroke="${primary}" stroke-width="5" stroke-linecap="round"/>
+        <path d="M132,186 C184,162 196,96 162,44" fill="none" stroke="${primary}" stroke-width="5" stroke-linecap="round"/>
+        <ellipse cx="42" cy="116" rx="18" ry="8" transform="rotate(-35 42 116)" fill="${primary}" stroke="${stroke}" stroke-width="2"/>
+        <ellipse cx="46" cy="78" rx="18" ry="8" transform="rotate(-15 46 78)" fill="${primary}" stroke="${stroke}" stroke-width="2"/>
+        <ellipse cx="64" cy="150" rx="18" ry="8" transform="rotate(-55 64 150)" fill="${primary}" stroke="${stroke}" stroke-width="2"/>
+        <ellipse cx="178" cy="116" rx="18" ry="8" transform="rotate(35 178 116)" fill="${primary}" stroke="${stroke}" stroke-width="2"/>
+        <ellipse cx="174" cy="78" rx="18" ry="8" transform="rotate(15 174 78)" fill="${primary}" stroke="${stroke}" stroke-width="2"/>
+        <ellipse cx="156" cy="150" rx="18" ry="8" transform="rotate(55 156 150)" fill="${primary}" stroke="${stroke}" stroke-width="2"/>
+      </svg>`,
+      starburst: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+        <polygon points="100,10 118,42 154,28 152,64 188,76 164,104 186,136 150,144 148,180 114,166 100,192 86,166 52,180 50,144 14,136 36,104 12,76 48,64 46,28 82,42" fill="${primary}" stroke="${stroke}" stroke-width="4"/>
+      </svg>`,
+      compass: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+        <circle cx="100" cy="100" r="80" fill="none" stroke="${primary}" stroke-width="5"/>
+        <circle cx="100" cy="100" r="66" fill="none" stroke="${primary}" stroke-width="2"/>
+        <polygon points="100,18 116,84 182,100 116,116 100,182 84,116 18,100 84,84" fill="${primary}" stroke="${stroke}" stroke-width="3"/>
+        <circle cx="100" cy="100" r="12" fill="${stroke}"/>
+      </svg>`,
+      bubble: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 170">
+        <path d="M28,16 H232 A18,18 0 0 1 250,34 V112 A18,18 0 0 1 232,130 H96 L54,158 L62,130 H28 A18,18 0 0 1 10,112 V34 A18,18 0 0 1 28,16 Z" fill="${primary}" stroke="${stroke}" stroke-width="5"/>
+      </svg>`
+    };
+    return map[name] || map.badge;
+  }
+  return { getPreset };
+})();
+
+/* =====================================================================
+   視覺淨化與高速翻譯（把日期、地址、電話、DM字眼從生圖提示詞抽離，只留純畫面）
+   ===================================================================== */
+const VISUAL_ANCHORS = [
+  { reg: /飛機|客機|班機/, clip: "giant commercial passenger jet airplane with wide wings and jet engines clearly visible" },
+  { reg: /戰鬥機|戰機/, clip: "supersonic fighter jet aircraft with wings and cockpit" },
+  { reg: /狗|犬|柴犬/, clip: "realistic canine dog subject in focus, detailed fur" },
+  { reg: /貓|貓咪/, clip: "realistic feline cat subject in focus, detailed whiskers" },
+  { reg: /保羅|彼得|使徒|摩西|耶穌/, clip: "bearded 1st-century Mediterranean biblical man in woven linen tunic and mantle cloak" },
+  { reg: /雅典|衛城|帕德嫩|神廟/, clip: "ancient Athens Acropolis stone steps, classical Parthenon marble temple columns" },
+  { reg: /聖誕|耶誕/, clip: "glowing Christmas tree with warm golden fairy lights, cozy winter festive atmosphere, bokeh lights" },
+  { reg: /市集|園遊會|攤位/, clip: "charming outdoor weekend artisan market with wooden stalls, warm string lights, festive evening atmosphere" },
+  { reg: /音樂會|演唱會|樂團/, clip: "atmospheric live music stage with warm spotlights, glowing audience silhouettes, acoustic instruments" },
+  { reg: /講座|課程|工作坊|論壇/, clip: "modern clean creative workshop studio space, warm architectural lighting, inspiring minimal aesthetic" },
+  { reg: /咖啡|甜點|美食|餐飲/, clip: "artisan coffee and pastries on warm wooden table, inviting golden hour cafe lighting, appetizing editorial photography" },
+  { reg: /特賣|週年慶|折扣|促銷/, clip: "vibrant stylish studio product display backdrop, dynamic geometric lighting, modern commercial aesthetic" },
+  { reg: /運動|排球|籃球|路跑|比賽/, clip: "dynamic sports arena action photography, dramatic stadium rim lighting, energetic motion" }
+];
+
+async function fastTranslateEn(text) {
+  if (!text || !text.trim()) return "";
+  let s = text.trim();
+  if (!hasCJK(s)) return s;
+  const q = encodeURIComponent(s);
+  const gtx = (async () => {
+    const ctrl = new AbortController(); setTimeout(() => ctrl.abort(), 5000);
+    const r = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${q}`, { signal: ctrl.signal });
+    if (!r.ok) throw new Error();
+    const j = await r.json();
+    const out = j[0].map(x => x[0]).join("").trim();
+    if (!out || hasCJK(out)) throw new Error();
+    return out;
+  })();
+  const mm = (async () => {
+    const ctrl = new AbortController(); setTimeout(() => ctrl.abort(), 5500);
+    const r = await fetch(`https://api.mymemory.translated.net/get?langpair=zh-TW|en&q=${q}`, { signal: ctrl.signal });
+    if (!r.ok) throw new Error();
+    const j = await r.json();
+    const out = (j?.responseData?.translatedText || "").trim();
+    if (!out || hasCJK(out)) throw new Error();
+    return out;
+  })();
+  try { return await Promise.any([gtx, mm]); } catch { return s; }
+}
+
+function stripCopywritingMetadata(rawZh) {
+  return (rawZh || "")
+    .replace(/(?:活動)?(?:時間|日期|地點|地址|費用|票價|報名費|報名方式|報名|聯絡|電話|主辦|對象|網站|LINE)[：:\s]+[^\n，,。]+/gi, " ")
+    .replace(/\d{4}[\/\-年]\d{1,2}[\/\-月]\d{1,2}日?/g, " ")
+    .replace(/\d{1,2}[\/月]\d{1,2}日?/g, " ")
+    .replace(/(?:上午|下午|晚上|中午|凌晨)?\s*\d{1,2}[:：點]\d{0,2}\s*(?:[-~～至到]\s*\d{1,2}[:：點]\d{0,2})?/g, " ")
+    .replace(/0\d{1,3}-?\d{3,4}-?\d{3,4}/g, " ")
+    .replace(/幫我做一張|幫我設計|幫我做|請做一張|做一張|畫一張|生成一張|製作|設計一張|海報|宣傳單|傳單|DM|dm|文宣|邀請卡|免費入場|歡迎參加|立即報名/g, " ")
+    .replace(/[，,。、；;：:\s]+/g, " ")
+    .trim();
+}
+
+async function compileAccurateVisualPrompt(rawZh, styleHint = "", forDM = false) {
+  let visualZh = forDM ? stripCopywritingMetadata(rawZh) : (rawZh || "").trim();
+  const anchors = [];
+
+  if (!forDM) {
+    if (/^我們/.test(visualZh)) { visualZh = visualZh.replace(/^我們/, "一群年輕主角（全身清晰入鏡），"); anchors.push("full body group of young people"); }
+    else if (/^我|[，,。！!？?\s]我/.test(visualZh)) { visualZh = visualZh.replace(/^我/, "一位年輕主角（全身與四肢清晰入鏡），").replace(/([，,。！!？?\s])我/g, "$1這位主角"); anchors.push("full body young protagonist"); }
+    if (/在飛機上/.test(visualZh) && /飛翔|展翅|動作|站/.test(visualZh)) {
+      visualZh = visualZh.replace(/在飛機上/g, "雙腳穩穩站在高空飛行的巨大民航客機機身與機翼頂部表面上，");
+      anchors.push("person standing on top of a giant commercial airplane exterior fuselage and wide wings in mid-air");
+    }
+    if (/做?飛翔的?動作|展翅動作/.test(visualZh)) {
+      visualZh = visualZh.replace(/做?飛翔的?動作|展翅動作/g, "雙腳站穩，雙手臂向左右兩側水平完全張開做出展翅姿勢");
+      anchors.push("both arms stretched wide open horizontally like wings");
+    }
+    if (/狂叫|大叫|吠叫|咆哮/.test(visualZh)) {
+      visualZh = visualZh.replace(/狂叫|大叫|吠叫|咆哮/g, "張大嘴巴露出牙齒大聲吼叫，充滿爆發力");
+      anchors.push("mouth wide open mid-bark showing teeth and tongue");
+    }
+  }
+
+  VISUAL_ANCHORS.forEach(a => { if (a.reg.test(rawZh)) anchors.push(a.clip); });
+  let en = visualZh ? await fastTranslateEn(visualZh) : "";
+  en = en.replace(/\bI'm\b|\bI am\b/gi, "A young protagonist is")
+         .replace(/\bon the plane\b/gi, "standing on top of a giant commercial airplane fuselage and wide wings");
+
+  const framing = forDM
+    ? "vertical poster background composition, main visual focal point centered in middle, clean uncluttered space at top and bottom margins for typography, absolutely NO text, NO letters, NO words, NO logos"
+    : "clean composition, high resolution, detailed lighting, no text watermark";
+
+  return [...new Set(anchors), en, styleHint || "editorial high quality visual art, atmospheric lighting", framing].filter(Boolean).join(", ");
+}
+
+/* =====================================================================
+   🎨 ImageGenEngine（Cloudflare Workers 私人無限制 ＋ 多通道備援）
+   ===================================================================== */
+const ImageGenEngine = (() => {
+  let channelCounter = 0;
+
+  async function validateAndCleanBlob(blob) {
+    const img = await createImageBitmap(blob), W = img.width, H = img.height;
+    const cv = document.createElement("canvas"); cv.width = W; cv.height = H;
+    const ctx = cv.getContext("2d"); ctx.drawImage(img, 0, 0);
+
+    const pts = [[W * 0.1, H * 0.08], [W * 0.85, H * 0.08], [W * 0.5, H * 0.22], [W * 0.15, H * 0.72], [W * 0.85, H * 0.85]];
+    let yellowHits = 0;
+    for (const [px, py] of pts) {
+      const p = ctx.getImageData(Math.floor(px), Math.floor(py), 1, 1).data;
+      if (p[0] > 220 && p[1] > 180 && p[1] < 235 && p[2] > 55 && p[2] < 140) yellowHits++;
+    }
+    if (yellowHits >= 4) throw new Error("RATE_LIMIT_BANNER");
+
+    const wmW = Math.min(170, Math.round(W * 0.22)), wmH = Math.min(34, Math.round(H * 0.04));
+    const x0 = W - wmW, y0 = H - wmH;
+    const refData = ctx.getImageData(x0, Math.max(0, y0 - wmH), wmW, wmH).data;
+    const target = ctx.getImageData(x0, y0, wmW, wmH), d = target.data;
+    for (let y = 0; y < wmH; y++) {
+      const blend = y / wmH;
+      for (let x = 0; x < wmW; x++) {
+        const i = (y * wmW + x) * 4, ri = (Math.min(wmH - 1, Math.max(0, wmH - 1 - (y % 6))) * wmW + x) * 4;
+        if (Math.abs(d[i] - refData[ri]) + Math.abs(d[i + 1] - refData[ri + 1]) + Math.abs(d[i + 2] - refData[ri + 2]) > 65 || y > wmH * 0.35) {
+          d[i] = Math.round(d[i] * (1 - blend * 0.85) + refData[ri] * (blend * 0.85));
+          d[i + 1] = Math.round(d[i + 1] * (1 - blend * 0.85) + refData[ri + 1] * (blend * 0.85));
+          d[i + 2] = Math.round(d[i + 2] * (1 - blend * 0.85) + refData[ri + 2] * (blend * 0.85));
+        }
+      }
+    }
+    ctx.putImageData(target, x0, y0);
+    return await new Promise(res => cv.toBlob(b => res(b || blob), "image/jpeg", 0.93));
+  }
+
+  async function tryCloudflareWorker({ prompt, width, height, quality, refDataUrl, strength }, cfg) {
+    const headers = { "Content-Type": "application/json" };
+    if (cfg.cfWorkerSecret) headers["X-API-Secret"] = cfg.cfWorkerSecret;
+    const mode = refDataUrl ? "img2img" : "flux";
+    const steps = mode === "img2img" ? 18 : (quality === "final" ? 8 : 4);
+    const res = await fetch(cfg.cfWorkerUrl, {
+      method: "POST", headers,
+      body: JSON.stringify({ prompt, width, height, mode, steps, imageBase64: refDataUrl || null, strength: strength || 0.72 })
+    });
+    if (!res.ok) throw new Error("CF Worker " + res.status);
+    const j = await res.json();
+    if (!j || !j.dataUrl) throw new Error(j?.error || "CF empty");
+    return { dataUrl: j.dataUrl, engine: j.engine || "Cloudflare Workers AI" };
+  }
+
+  async function tryGeminiImage(prompt, geminiKey, refDataUrl = null) {
+    const parts = [{ text: prompt }];
+    if (refDataUrl && refDataUrl.includes("base64,")) {
+      const [meta, data] = refDataUrl.split("base64,");
+      const mime = (meta.match(/data:([^;]+)/) || [])[1] || "image/jpeg";
+      parts.push({ inlineData: { mimeType: mime, data } });
+    }
+    const models = ["gemini-2.5-flash-image-preview", "gemini-2.0-flash-exp-image-generation"];
+    for (const m of models) {
+      try {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${encodeURIComponent(geminiKey)}`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseModalities: ["TEXT", "IMAGE"] } })
+        });
+        if (!res.ok) continue;
+        const j = await res.json();
+        const imgPart = (j?.candidates?.[0]?.content?.parts || []).find(p => p.inlineData?.data);
+        if (imgPart) return { dataUrl: `data:${imgPart.inlineData.mimeType || "image/png"};base64,${imgPart.inlineData.data}`, engine: "Gemini 原生引擎" };
+      } catch {}
+    }
+    throw new Error("Gemini image unavailable");
+  }
+
+  async function tryHuggingFace(prompt, w, h, quality, token) {
+    const res = await fetch("https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ inputs: prompt, parameters: { width: Math.min(1024, Math.round(w / 16) * 16), height: Math.min(1024, Math.round(h / 16) * 16), num_inference_steps: quality === "final" ? 8 : 4 } })
+    });
+    if (!res.ok) throw new Error("HF " + res.status);
+    const blob = await res.blob();
+    if (blob.size < 2000) throw new Error("HF empty");
+    return { dataUrl: await blobToDataURL(blob), engine: "HF FLUX.1" };
+  }
+
+  async function tryAIHorde(prompt, w, h, onProgress) {
+    if (onProgress) onProgress("切換至 AI Horde 免費分散式 GPU 生成中…");
+    const hw = Math.min(1024, Math.max(512, Math.floor(w / 64) * 64));
+    const hh = Math.min(1024, Math.max(512, Math.floor(h / 64) * 64));
+    const res = await fetch("https://stablehorde.net/api/v2/generate/async", {
+      method: "POST", headers: { "Content-Type": "application/json", "apikey": "0000000000" },
+      body: JSON.stringify({ prompt, params: { width: hw, height: hh, steps: 20, n: 1 } })
+    });
+    if (!res.ok) throw new Error("Horde init");
+    const { id } = await res.json();
+    for (let i = 0; i < 18; i++) {
+      await sleep(2200);
+      const st = await (await fetch(`https://stablehorde.net/api/v2/generate/status/${id}`)).json();
+      if (st.done && st.generations?.[0]?.img) {
+        const b = await (await fetch(st.generations[0].img)).blob();
+        return { dataUrl: await blobToDataURL(b), engine: "AI Horde GPU" };
+      }
+    }
+    throw new Error("Horde timeout");
+  }
+
+  async function generate({ prompt, width = 768, height = 1024, seed = rand(), quality = "draft", refDataUrl = null, strength = 0.72, onProgress = null }) {
+    const cfg = getConfig();
+    const cleanPrompt = prompt.trim();
+
+    if (refDataUrl && cfg.geminiKey) {
+      try {
+        if (onProgress) onProgress("Gemini 原生多模態引導生成中…");
+        const r = await tryGeminiImage(cleanPrompt, cfg.geminiKey, refDataUrl);
+        return { ...r, seed };
+      } catch {}
+    }
+
+    if (cfg.cfWorkerUrl) {
+      try {
+        if (onProgress) onProgress(refDataUrl ? "Cloudflare Worker 圖生圖構圖引導中…" : `Cloudflare FLUX (${quality === "final" ? "精繪" : "草稿"}) 生圖中…`);
+        const r = await tryCloudflareWorker({ prompt: cleanPrompt, width, height, quality, refDataUrl, strength }, cfg);
+        return { ...r, seed };
+      } catch (e) { console.warn("CF Worker fallback:", e); }
+    }
+
+    if (cfg.geminiKey) {
+      try {
+        if (onProgress) onProgress("Gemini 原生視覺引擎生成中…");
+        const r = await tryGeminiImage(cleanPrompt, cfg.geminiKey, refDataUrl);
+        return { ...r, seed };
+      } catch {}
+    }
+
+    if (cfg.hfToken) {
+      try {
+        if (onProgress) onProgress("HuggingFace FLUX.1 高速生圖中…");
+        const r = await tryHuggingFace(cleanPrompt, width, height, quality, cfg.hfToken);
+        return { ...r, seed };
+      } catch {}
+    }
+
+    const slot = (channelCounter++) % 2;
+    const routes = [
+      { model: quality === "final" ? "flux" : (slot === 0 ? "flux" : "turbo"), jitter: 0 },
+      { model: slot === 0 ? "turbo" : "flux", jitter: 1 },
+      { model: "turbo", jitter: 2 }
+    ];
+    for (const rt of routes) {
+      try {
+        if (onProgress) onProgress(`免費多節點生圖中 (${rt.model})…`);
+        const offsets = [[0, 0], [-8, -8], [8, -8]];
+        const [dw, dh] = offsets[rt.jitter % offsets.length];
+        const q = new URLSearchParams({
+          width: String(Math.max(256, width + dw)), height: String(Math.max(256, height + dh)),
+          seed: String(seed + rt.jitter), model: rt.model, enhance: "false", nologo: "true", nofeed: "true", private: "true", safe: "false"
+        });
+        const pStr = rt.jitter > 0 ? `${cleanPrompt} [v${(seed + rt.jitter) % 991}]` : cleanPrompt;
+        const url = "https://image.pollinations.ai/prompt/" + encodeURIComponent(pStr) + "?" + q.toString();
+        const ctrl = new AbortController(); setTimeout(() => ctrl.abort(), 25000);
+        const res = await fetch(url, { referrerPolicy: "no-referrer", signal: ctrl.signal });
+        if (!res.ok) continue;
+        let b = await res.blob();
+        if (b.size < 1500) continue;
+        b = await validateAndCleanBlob(b);
+        return { dataUrl: await blobToDataURL(b), seed, engine: `Pollinations (${rt.model})` };
+      } catch { await sleep(300); }
+    }
+
+    const hr = await tryAIHorde(cleanPrompt, width, height, onProgress);
+    return { ...hr, seed };
+  }
+
+  return { generate };
+})();
+
+/* =====================================================================
+   🧠 AIBrain v2（真實 LLM 設計大腦：Gemini -> Groq -> Cloudflare 70B LLM -> 強化版 DM 離線解析器）
+   ===================================================================== */
+const AIBrain = (() => {
+  /* 強健的 JSON 擷取器（過濾任何 Markdown 或前言雜訊） */
+  function safeExtractJson(raw) {
+    if (!raw) return null;
+    const cleaned = String(raw).replace(/```json/gi, "").replace(/```/g, "").trim();
+    try { return JSON.parse(cleaned); } catch {}
+    const start = cleaned.indexOf("{"), end = cleaned.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      try { return JSON.parse(cleaned.slice(start, end + 1)); } catch {}
+    }
+    return null;
+  }
+
+  async function callLLMJson(systemPrompt, historyMsgs, userMessage) {
+    const cfg = getConfig();
+    const recent = historyMsgs.slice(-6).map(m => ({ role: m.role === "ai" ? "assistant" : "user", content: m.text }));
+
+    /* 優先 1：Gemini（依序嘗試 2.5-flash 與 2.0-flash） */
+    if (cfg.geminiKey) {
+      const contents = [
+        ...recent.map(m => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+        { role: "user", parts: [{ text: userMessage }] }
+      ];
+      for (const gm of ["gemini-2.5-flash", "gemini-2.0-flash"]) {
+        try {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${gm}:generateContent?key=${encodeURIComponent(cfg.geminiKey)}`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents,
+              generationConfig: { responseMimeType: "application/json", temperature: 0.35 }
+            })
+          });
+          if (!res.ok) continue;
+          const j = await res.json();
+          const parsed = safeExtractJson(j?.candidates?.[0]?.content?.parts?.[0]?.text || "");
+          if (parsed) { parsed._brainName = `Gemini (${gm})`; return parsed; }
+        } catch {}
+      }
+    }
+
+    /* 優先 2：Groq Llama 3.3 70B */
+    if (cfg.groqKey) {
+      try {
+        const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${cfg.groqKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "llama-3.3-70b-versatile",
+            response_format: { type: "json_object" },
+            messages: [{ role: "system", content: systemPrompt }, ...recent, { role: "user", content: userMessage }],
+            temperature: 0.35
+          })
+        });
+        if (res.ok) {
+          const j = await res.json();
+          const parsed = safeExtractJson(j?.choices?.[0]?.message?.content || "");
+          if (parsed) { parsed._brainName = "Groq Llama-3.3 70B"; return parsed; }
+        }
+      } catch {}
+    }
+
+    /* 優先 3：Cloudflare Worker 內建免費 70B AI 設計大腦（免 API Key！） */
+    if (cfg.cfWorkerUrl) {
+      try {
+        const headers = { "Content-Type": "application/json" };
+        if (cfg.cfWorkerSecret) headers["X-API-Secret"] = cfg.cfWorkerSecret;
+        const res = await fetch(cfg.cfWorkerUrl, {
+          method: "POST", headers,
+          body: JSON.stringify({
+            mode: "chat",
+            system: systemPrompt + "\nCRITICAL: Output ONLY valid raw JSON object. Do NOT wrap in markdown or add any text outside the JSON.",
+            messages: recent,
+            prompt: userMessage
+          })
+        });
+        if (res.ok) {
+          const j = await res.json();
+          const parsed = safeExtractJson(j?.text || "");
+          if (parsed) {
+            parsed._brainName = `Cloudflare ${(j.model || "Llama").split("/").pop()}`;
+            return parsed;
+          }
+        }
+      } catch (e) { console.warn("CF LLM fallback:", e); }
+    }
+
+    return null;
+  }
+
+  const COLOR_MAP = {
+    "金色": "#f5c451", "金": "#f5c451", "黃色": "#fde047", "黃": "#fde047",
+    "白色": "#ffffff", "白": "#ffffff", "黑色": "#111111", "黑": "#111111",
+    "紅色": "#ef4444", "紅": "#ef4444", "藍色": "#38bdf8", "藍": "#38bdf8",
+    "綠色": "#22c55e", "綠": "#22c55e", "米色": "#f4ecd8", "深綠": "#1e2d24",
+    "咖啡": "#6b4c2b", "橘色": "#fb923c", "紫色": "#a855f7", "粉紅": "#f472b6"
+  };
+  const FONT_MAP = {
+    "宋體": "Noto Serif TC", "明體": "Noto Serif TC", "襯線": "Noto Serif TC",
+    "黑體": "Noto Sans TC", "楷體": "LXGW WenKai TC", "手寫": "LXGW WenKai TC",
+    "圓體": "Huninn", "粉圓": "Huninn"
+  };
+
+  /* 強化版繁體中文 DM / 海報欄位萃取器（確保時間、地點、費用、亮點、聯絡資訊一個都不漏！） */
+  function extractDMFields(raw) {
+    const text = (raw || "").trim();
+    const segments = text.split(/[\n；;]+/).flatMap(line => line.split(/(?<![0-9])[，,。](?![0-9])/)).map(s => s.trim()).filter(Boolean);
+
+    let title = "", subtitle = "", badge = "", timeStr = "", dateStr = "", locStr = "", feeStr = "", contactStr = "", ctaStr = "";
+    const highlights = [];
+
+    const pull = (seg, reg) => { const m = seg.match(reg); return m ? (m[1] || "").trim() : ""; };
+
+    for (const seg of segments) {
+      if (!title && /^(?:主標|主標題|標題|活動名稱|主題|名稱)[：:\s]/.test(seg)) {
+        title = seg.replace(/^(?:主標|主標題|標題|活動名稱|主題|名稱)[：:\s]+/, "").replace(/^[「『"']|[」』"']$/g, "").trim();
+        continue;
+      }
+      if (!subtitle && /^(?:副標|副標題|標語|slogan|口號)[：:\s]/i.test(seg)) {
+        subtitle = seg.replace(/^(?:副標|副標題|標語|slogan|口號)[：:\s]+/i, "").trim();
+        continue;
+      }
+      if (/^(?:活動)?(?:時間|日期|日期時間)[：:\s]/.test(seg)) {
+        const val = seg.replace(/^(?:活動)?(?:時間|日期|日期時間)[：:\s]+/, "").trim();
+        timeStr = timeStr ? `${timeStr} ${val}` : val;
+        continue;
+      }
+      if (/^(?:活動)?(?:地點|地址|場所|位置|會場)[：:\s]/.test(seg)) {
+        locStr = seg.replace(/^(?:活動)?(?:地點|地址|場所|位置|會場)[：:\s]+/, "").trim();
+        continue;
+      }
+      if (/^(?:費用|票價|價格|報名費|門票|收費)[：:\s]/.test(seg)) {
+        feeStr = seg.replace(/^(?:費用|票價|價格|報名費|門票|收費)[：:\s]+/, "").trim();
+        continue;
+      }
+      if (/^(?:報名|聯絡|電話|主辦|協辦|洽詢|LINE|對象)[：:\s]/i.test(seg)) {
+        contactStr = contactStr ? `${contactStr} · ${seg}` : seg;
+        continue;
+      }
+      if (/^(?:亮點|內容|活動內容|特色|優惠|項目)[：:\s]/.test(seg)) {
+        highlights.push(seg.replace(/^(?:亮點|內容|活動內容|特色|優惠|項目)[：:\s]+/, "").trim());
+        continue;
+      }
+
+      /* 行內自然語句自動偵測（例如：「12/24晚上7點」、「在台中市民廣場」、「免費入場」、「有交換禮物和樂團」） */
+      const dtM = seg.match(/(?:(?:\d{4}[\/\-年])?\d{1,2}[\/月]\d{1,2}日?(?:\s*\([一二三四五六日天]\))?[^，,。\n]*)|(?:(?:每週|本週|下週|週|星期)[一二三四五六日天][^，,。\n]*)|(?:(?:上午|下午|晚上|中午)\s*\d{1,2}[:：點]\d{0,2}[^，,。\n]*)/);
+      if (dtM && !timeStr) { timeStr = dtM[0].trim(); }
+
+      const locM = pull(seg, /(?:地點[在是為：:\s]?|地址[在是為：:\s]?|在|於)([\u4e00-\u9fffA-Za-z0-9\-樓號館區市縣路街段巷弄]{2,22})/);
+      if (locM && !locStr && !/^(?:畫面|背景|上面|下面|左邊|右邊|中間|這裡|那裡|空中|天上|飛機)/.test(locM)) {
+        locStr = locM.replace(/(?:舉行|舉辦|開跑|登場|見)$/, "");
+      }
+
+      if (/免費入場|免費參加|自由入場|免報名費/.test(seg) && !feeStr) feeStr = seg.match(/免費入場|免費參加|自由入場|免報名費/)[0];
+      else if (/\d+\s*元|\$\s*\d+/.test(seg) && !feeStr) feeStr = seg.match(/(?:每人|門票|費用|特價|優惠價)?\s*\$?\d+\s*元?/)[0];
+
+      if (/^(?:有|包含|提供|現場有|活動有)/.test(seg)) {
+        highlights.push(seg.replace(/^(?:有|包含|提供|現場有|活動有)/, "").trim());
+      }
+    }
+
+    if (!title) {
+      const m1 = text.match(/(?:做一張|設計一張?|幫我做|製作|畫一張)?(?:關於)?「?([\u4e00-\u9fffA-Za-z0-9\s]{2,18}?)」?(?:的)?(?:DM|dm|海報|宣傳單|傳單|文宣|邀請卡|封面)/);
+      if (m1 && m1[1].trim().length >= 2) {
+        title = m1[1].replace(/^(?:一張|一個|給我|幫我|關於|的)+/, "").trim();
+      } else {
+        const firstClean = stripCopywritingMetadata(segments[0] || text);
+        title = (firstClean || segments[0] || "精選活動").slice(0, 14).trim();
+      }
+    }
+
+    if (!subtitle) {
+      subtitle = highlights.length ? highlights.join(" · ").slice(0, 26) : "誠摯邀請 · 精彩登場";
+    }
+    if (!badge) {
+      if (/聖誕|耶誕/.test(text)) badge = "🎄 聖誕特別企劃";
+      else if (/特賣|優惠|折扣|促銷|週年慶/.test(text)) badge = "🔥 限時優惠特輯";
+      else if (/市集|園遊會/.test(text)) badge = "🎪 週末風格市集";
+      else if (/講座|課程|工作坊/.test(text)) badge = "✨ 專題講座 / 課程";
+      else if (/音樂|演唱/.test(text)) badge = "🎵 LIVE 音樂盛會";
+      else badge = "✦ SPECIAL EVENT";
+    }
+
+    const infoLines = [];
+    if (dateStr || timeStr) infoLines.push(`📅 時間：${[dateStr, timeStr].filter(Boolean).join(" ")}`);
+    if (locStr) infoLines.push(`📍 地點：${locStr}`);
+    if (feeStr) infoLines.push(`🎫 費用：${feeStr}`);
+    if (highlights.length && subtitle !== highlights.join(" · ").slice(0, 26)) infoLines.push(`✨ 亮點：${highlights.join("、")}`);
+    if (contactStr) infoLines.push(`📌 ${contactStr}`);
+    if (!infoLines.length) infoLines.push("📅 時間與地點可直接在對話中補充修改");
+
+    ctaStr = /免費/.test(feeStr || text) ? "免費入場 · 歡迎攜伴參加" : /特賣|優惠|折扣/.test(text) ? "限時優惠 · 把握機會" : "立即報名 · 誠摯邀請";
+
+    return { title, subtitle, badge, infoLines, ctaStr, hasExplicitDetails: !!(timeStr || locStr || feeStr || contactStr || highlights.length) };
+  }
+
+  /* 確保 LLM 輸出如果漏掉使用者明明有寫的時間/地點，由程式強制補回（雙重保險） */
+  function enforceNoMissingDMDetails(plan, userText, isNewDM) {
+    if (!plan || !isNewDM) return plan;
+    const extracted = extractDMFields(userText);
+    if (!extracted.hasExplicitDetails) return plan;
+
+    const ops = Array.isArray(plan.layout_ops) ? plan.layout_ops : [];
+    const serialized = JSON.stringify(ops);
+    const missingLines = extracted.infoLines.filter(line => {
+      const coreVal = line.replace(/^[^：:]+[：:]\s*/, "").trim();
+      return coreVal.length >= 2 && !serialized.includes(coreVal.slice(0, Math.min(5, coreVal.length)));
+    });
+
+    if (missingLines.length > 0) {
+      const existingCard = ops.find(o => o.op === "add_info_card");
+      if (existingCard && Array.isArray(existingCard.lines)) {
+        existingCard.lines.push(...missingLines);
+      } else {
+        ops.push({
+          op: "add_info_card",
+          lines: extracted.infoLines,
+          y: 0.82,
+          theme: "dark"
+        });
+      }
+      plan.layout_ops = ops;
+    }
+    return plan;
+  }
+
+  async function handlePosterChat(userText, canvasState, historyMsgs, styleHint) {
+    const t = userText.trim();
+    const isEmpty = !canvasState.hasBgImage && canvasState.texts.length === 0;
+    const isDMIntent = /DM|dm|海報|傳單|宣傳單|文宣|邀請卡|活動|晚會|市集|講座|課程|促銷|特賣|比賽|時間[：:]|地點[：:]|地址[：:]|費用[：:]|日期[：:]/.test(t);
+
+    const sys = `你是頂級繁體中文平面設計師與視覺總監（專精活動 DM、海報、文宣與社群圖）。
+你必須仔細閱讀使用者的所有資訊，並根據「目前畫布狀態」輸出嚴格 JSON 指揮畫布。
+目前畫布狀態：${JSON.stringify(canvasState)}
+
+【絕對遵守的設計規則】
+1. 絕對不能遺漏使用者提供的任何關鍵資訊！只要使用者提到「日期、時間、地點、地址、費用、活動內容/亮點、報名方式、電話」，務必原封不動全部放進 add_info_card 的 lines 陣列裡（加上合適圖示如 📅 📍 🎫 ✨ 📞）。
+2. 文案與生圖完全分離：image_prompt_en 只能寫純英文視覺場景與美術光影，絕對禁止把日期、地址、中文標題寫進 image_prompt_en！必須加上 "vertical poster background with clean uncluttered space at top 25% and bottom 30% for typography, NO text, NO letters, NO words"。
+3. 區分「做 DM/海報」vs「純畫一張圖」：
+   - 若使用者要製作 DM / 海報 / 傳單 / 活動文宣：image_action 設為 "generate"、clear_layout 設為 true，並且在 layout_ops 完整配置：add_scrim（上下漸層確保文字清楚）、add_pill（頂部小標籤）、add_text（主標 title + 副標 subtitle）、add_svg（分隔線或裝飾）、add_info_card（底部結構化時間/地點/亮點資訊卡）、add_pill（底部行動呼籲 CTA）。
+   - 若使用者只是要畫一張純圖片（例如「一隻柴犬在公園跑」，沒有活動資訊也沒提海報/DM）：image_action 設為 "generate"、clear_layout 設為 true、layout_ops 設為 []（不要亂加文字！）。
+4. 對話修改原則：
+   - 若使用者只要求改文字（改時間、改地點、改標題、放大、換色、換字型、移位、加 SVG 裝飾）：image_action 務必設為 "none"！只透過 update_text / update_info_card / add_svg 精準修改，絕對不要重畫底圖。
+   - 若使用者要求改背景或畫面（例如「背景改下雪」、「加一點串燈」）：image_action 設為 "refine"、clear_layout 設為 false、keep_seed 設為 true，並以 "Keep exact subject and composition; ONLY modify: ..." 開頭寫 image_prompt_en。
+
+【可用 JSON 格式與操作指令】
+{
+  "reply": "用專業且簡潔的繁體中文告訴使用者你放上了哪些資訊與設計調整",
+  "image_action": "none" | "generate" | "refine",
+  "image_prompt_en": "英文視覺指令（若 image_action 為 none 則留空）",
+  "keep_seed": true 或 false,
+  "clear_layout": true 或 false,
+  "layout_ops": [
+    {"op":"add_scrim","position":"top_bottom","color":"#0a0d16","strength":0.78},
+    {"op":"add_frame","style":"border"},
+    {"op":"add_pill","role":"badge","text":"🎄 特別企劃","x":0.5,"y":0.09,"bgColor":"#f5c451","textColor":"#111111"},
+    {"op":"add_text","role":"title","text":"主標題","x":0.5,"y":0.18,"fontSize":68,"color":"#ffffff","fontFamily":"Noto Serif TC","stroke":"#000000","strokeWidth":4},
+    {"op":"add_svg","name":"分隔線","preset":"divider","x":0.5,"y":0.25,"widthRatio":0.52,"primary":"#f5c451","stroke":"#111111"},
+    {"op":"add_text","role":"subtitle","text":"副標題或活動亮點","x":0.5,"y":0.30,"fontSize":28,"color":"#f5c451","fontFamily":"Noto Sans TC","stroke":"#000000","strokeWidth":2},
+    {"op":"add_info_card","lines":["📅 時間：...","📍 地點：...","🎫 費用：..."],"y":0.80,"theme":"dark","accentColor":"#f5c451"},
+    {"op":"add_pill","role":"cta","text":"免費入場 · 歡迎參加","x":0.5,"y":0.93,"bgColor":"#ef4444","textColor":"#ffffff"},
+    {"op":"update_text","target":"title|subtitle|info|badge|cta|all","text":"選填新字","replaceFrom":"選填舊詞","replaceTo":"選填新詞","fontSizeDelta":12,"color":"#f5c451","fontFamily":"Noto Serif TC","dx":0,"dy":-40,"x":0.5,"y":0.8},
+    {"op":"delete_object","target":"title|subtitle|info|badge|cta|frame"}
+  ]
+}`;
+
+    const llmRes = await callLLMJson(sys, historyMsgs, userText);
+    if (llmRes && llmRes.reply) {
+      const isNewDM = llmRes.image_action === "generate" && isDMIntent;
+      return enforceNoMissingDMDetails(llmRes, userText, isNewDM);
+    }
+
+    /* ============ 強化版離線智慧設計引擎（即使沒有任何 LLM 依然精準出 DM 與時間地點） ============ */
+    const ops = [], notes = [];
+    let pickedColor = "#f5c451";
+    for (const [k, hex] of Object.entries(COLOR_MAP)) if (t.includes(k)) { pickedColor = hex; break; }
+
+    /* 1. SVG 向量裝飾請求 */
+    const svgMap = [
+      [/捲軸|緞帶|橫幅/, "ribbon", "標題捲軸", 0.5, 0.22, 0.72],
+      [/徽章|印章|獎章/, "badge", "復古徽章", 0.82, 0.14, 0.24],
+      [/分隔線|分割線/, "divider", "古典分隔線", 0.5, 0.30, 0.58],
+      [/花紋框|四角框|雕花/, "corners", "四角雕花框", 0.5, 0.5, 0.92],
+      [/帳篷|市集圖示/, "tent", "市集帳篷", 0.5, 0.72, 0.28],
+      [/橄欖枝|花環|桂冠/, "olive", "橄欖枝環", 0.5, 0.5, 0.42],
+      [/星徽|促銷|爆炸/, "starburst", "促銷星徽", 0.82, 0.18, 0.24],
+      [/羅盤|指南針/, "compass", "古典羅盤", 0.82, 0.82, 0.22],
+      [/對話框|氣泡/, "bubble", "對話氣泡", 0.5, 0.5, 0.38]
+    ];
+    for (const [reg, preset, label, x, y, wr] of svgMap) {
+      if (reg.test(t) && /加|放|畫|要|來個|SVG|圖示|裝飾/.test(t)) {
+        ops.push({ op: "add_svg", name: label, preset, x, y, widthRatio: wr, primary: pickedColor, stroke: "#1e2d24" });
+        notes.push(`加入向量裝飾「${label}」`);
+      }
+    }
+
+    /* 2. 全新 DM / 海報生成（強制萃取所有時間、地點、費用、亮點！） */
+    const asksNewDM = isDMIntent && (isEmpty || /重做|新海報|新DM|做一張|設計一張|幫我做|幫我設計|製作/.test(t));
+    if (asksNewDM) {
+      const dm = extractDMFields(t);
+      const isWarmLight = /復古|羊皮紙|水彩|文青|手繪/.test(t);
+      const accent = /聖誕|特賣|促銷/.test(t) ? "#ef4444" : "#f5c451";
+      const enPrompt = await compileAccurateVisualPrompt(t, styleHint, true);
+
+      return {
+        _brainName: "本機智慧 DM 引擎",
+        reply: `已為你生成「${dm.title}」完整 DM！\n• 主標：${dm.title}（副標：${dm.subtitle}）\n• 資訊卡已放上：${dm.infoLines.join(" / ")}\n若想修改文字、時間地點或背景氛圍，直接用對話告訴我就行。`,
+        image_action: "generate",
+        image_prompt_en: enPrompt,
+        keep_seed: false,
+        clear_layout: true,
+        layout_ops: [
+          { op: "add_scrim", position: "top_bottom", color: isWarmLight ? "#1a1410" : "#0b0f1a", strength: 0.76 },
+          { op: "add_frame", style: "border" },
+          { op: "add_pill", role: "badge", text: dm.badge, x: 0.5, y: 0.085, bgColor: accent, textColor: accent === "#f5c451" ? "#111111" : "#ffffff" },
+          { op: "add_text", role: "title", text: dm.title, x: 0.5, y: 0.175, fontSize: dm.title.length > 8 ? 54 : 68, color: "#ffffff", fontFamily: "Noto Serif TC", stroke: "#0a0a0a", strokeWidth: 4 },
+          { op: "add_svg", name: "分隔線", preset: "divider", x: 0.5, y: 0.245, widthRatio: 0.54, primary: "#f5c451", stroke: "#111111" },
+          { op: "add_text", role: "subtitle", text: dm.subtitle, x: 0.5, y: 0.295, fontSize: 27, color: "#fde68a", fontFamily: "Noto Sans TC", stroke: "#000000", strokeWidth: 2 },
+          { op: "add_info_card", lines: dm.infoLines, y: 0.79, theme: "dark", accentColor: "#f5c451" },
+          { op: "add_pill", role: "cta", text: dm.ctaStr, x: 0.5, y: 0.925, bgColor: accent, textColor: accent === "#f5c451" ? "#111111" : "#ffffff" },
+          ...ops
+        ]
+      };
+    }
+
+    /* 3. 修改現有畫布的文字／時間／地點／排版（不重畫底圖） */
+    const asksEditInfo = !isEmpty && (/標題|主標|副標|內文|時間|地點|地址|費用|價格|資訊|字|放大|縮小|往上|往下|左移|右移|置中|外框|羊皮紙|宋體|黑體|楷體|圓體|刪除/.test(t));
+    if (asksEditInfo) {
+      /* 若使用者說「時間改成 XXX」或「地點改在 YYY」，精準更新資訊卡！ */
+      const newTimeM = t.match(/(?:時間|日期)(?:改成|改為|換成|設為|是)?[：:\s]*([^，,。\n]+)/);
+      const newLocM = t.match(/(?:地點|地址)(?:改成|改為|改在|換成|在)?[：:\s]*([^，,。\n]+)/);
+      const newFeeM = t.match(/(?:費用|票價|價格)(?:改成|改為|換成)?[：:\s]*([^，,。\n]+)/);
+      if (newTimeM) { ops.push({ op: "update_info_line", prefix: "📅 時間：", value: newTimeM[1].trim() }); notes.push(`更新時間為「${newTimeM[1].trim()}」`); }
+      if (newLocM) { ops.push({ op: "update_info_line", prefix: "📍 地點：", value: newLocM[1].trim() }); notes.push(`更新地點為「${newLocM[1].trim()}」`); }
+      if (newFeeM) { ops.push({ op: "update_info_line", prefix: "🎫 費用：", value: newFeeM[1].trim() }); notes.push(`更新費用為「${newFeeM[1].trim()}」`); }
+
+      const target = /副標/.test(t) ? "subtitle" : /資訊|時間|地點/.test(t) ? "info" : /全部|所有字/.test(t) ? "all" : "title";
+      const upd = { op: "update_text", target };
+      let changed = false;
+      const renameM = t.match(/(?:標題|主標|副標|文字)(?:改成|改名|換成|寫)[：:「"]?([^，,。\n」"]+)[」"]?/);
+      if (renameM) { upd.text = renameM[1].trim(); changed = true; notes.push(`文字改為「${upd.text}」`); }
+      if (/放大|大一點|變大/.test(t)) { upd.fontSizeDelta = 14; changed = true; notes.push("放大字級"); }
+      if (/縮小|小一點|變小/.test(t)) { upd.fontSizeDelta = -12; changed = true; notes.push("縮小字級"); }
+      if (/往上|上移/.test(t)) { upd.dy = -50; changed = true; notes.push("往上移動"); }
+      if (/往下|下移/.test(t)) { upd.dy = 50; changed = true; notes.push("往下移動"); }
+      if (/往左|左移/.test(t)) { upd.dx = -50; changed = true; notes.push("往左移動"); }
+      if (/往右|右移/.test(t)) { upd.dx = 50; changed = true; notes.push("往右移動"); }
+      if (/置中/.test(t)) { upd.x = 0.5; upd.align = "center"; changed = true; notes.push("水平置中"); }
+      for (const [k, hex] of Object.entries(COLOR_MAP)) if (t.includes(k)) { upd.color = hex; changed = true; notes.push(`換成${k}`); break; }
+      for (const [k, font] of Object.entries(FONT_MAP)) if (t.includes(k)) { upd.fontFamily = font; changed = true; notes.push(`切換為${k}`); break; }
+      if (changed) ops.push(upd);
+      if (/外框|邊框/.test(t)) { ops.push({ op: "add_frame", style: "border" }); notes.push("加上外框"); }
+      if (/羊皮紙/.test(t)) { ops.push({ op: "add_frame", style: "parchment" }); notes.push("切換羊皮紙紋"); }
+
+      if (ops.length > 0 && !/背景|底圖|重畫/.test(t)) {
+        return {
+          _brainName: "本機智慧 DM 引擎",
+          reply: `已完成修改：${notes.join("、")}（保留原底圖不重畫）。`,
+          image_action: "none",
+          layout_ops: ops
+        };
+      }
+    }
+
+    /* 4. 純生圖或對話修改底圖 */
+    const modEn = await fastTranslateEn(t);
+    const refinePrompt = !isEmpty && canvasState.lastBgPromptEn
+      ? `Keep exact subject, pose, and composition; ONLY modify: ${modEn}. Base scene: ${canvasState.lastBgPromptEn}`
+      : await compileAccurateVisualPrompt(t, styleHint, false);
+
+    return {
+      _brainName: "本機智慧視覺引擎",
+      reply: isEmpty ? `已根據「${t}」為你生成純視覺圖片。若要加上 DM 標題、時間或地點，直接告訴我內容即可！` : `已保留原本排版與文字，針對「${t}」更新底圖。`,
+      image_action: isEmpty ? "generate" : "refine",
+      image_prompt_en: refinePrompt,
+      keep_seed: !isEmpty,
+      clear_layout: false,
+      layout_ops: ops
+    };
+  }
+
+  /* 動畫導演大腦 */
+  async function handleAnimChat(userText, animState, historyMsgs, styleHint) {
+    const sys = `你是 2D 骨骼動畫導演。根據「目前動畫狀態」與「使用者對話」輸出嚴格 JSON 指揮 14×14 骨骼動作與多幕時間軸。
+目前狀態：${JSON.stringify(animState)}
+可用 actionMode：wings, bark, preach, run, walk, jump, playMusic, fight, idle, none。
+輸出 JSON：
+{
+  "reply": "簡短繁體中文回覆",
+  "set_total_duration": null 或秒數,
+  "ops": [
+    {"op":"create_scenes","replace":true,"scenes":[{"title":"第1幕","prompt_zh":"...","prompt_en":"英文描述(清楚畫出完整四肢與載具，NO text)","actionMode":"wings","subtitle":"","amps":{"limb":1.3,"mouth":1.2,"breath":1.0,"cloth":1.2}}]},
+    {"op":"update_current","actionMode":"選填","amps":{"limb":1.6,"mouth":1.8,"breath":1.1,"cloth":1.3},"subtitle":"選填","redraw":false,"prompt_zh":"選填","prompt_en":"選填"}
+  ]
+}`;
+    const llmRes = await callLLMJson(sys, historyMsgs, userText);
+    if (llmRes && llmRes.reply) return llmRes;
+
+    const t = userText.trim();
+    let totalDur = null;
+    const minM = t.match(/(\d+)\s*分鐘/); if (minM) totalDur = Math.min(900, Math.max(10, +minM[1] * 60));
+    const secM = t.match(/(\d+)\s*秒/); if (secM && !minM) totalDur = Math.min(900, Math.max(4, +secM[1]));
+
+    const detectAct = s => {
+      if (/飛翔|展翅|飛機上|張開手/.test(s)) return "wings";
+      if (/狂叫|大叫|吠|咆哮|張嘴/.test(s)) return "bark";
+      if (/宣教|講道|演講|舉手|揮手/.test(s)) return "preach";
+      if (/跑|奔跑|衝刺/.test(s)) return "run";
+      if (/走|散步/.test(s)) return "walk";
+      if (/跳|躍/.test(s)) return "jump";
+      if (/彈|吉他|鋼琴|演奏/.test(s)) return "playMusic";
+      if (/打|戰鬥|出拳|揮劍/.test(s)) return "fight";
+      if (/呼吸|靜靜/.test(s)) return "idle";
+      return null;
+    };
+
+    const hasScenes = animState.sceneCount > 0 && animState.currentHasImage;
+    const asksAdd = /新增一幕|加一幕|第二幕|下一幕|再加一幕|多一幕/.test(t);
+    const asksRigOnly = hasScenes && !asksAdd && !/重畫|背景換|場景換|改成夜晚|改成下雨|換成/.test(t) &&
+      (/動作改|動大|動小|幅度|張大|閉嘴|嘴巴|手腳|呼吸|風力|字幕|分鐘|秒/.test(t) || (detectAct(t) && t.length <= 12));
+
+    if (asksRigOnly) {
+      const amps = { ...(animState.currentAmps || { limb: 1.2, mouth: 1.2, breath: 1.0, cloth: 1.1 }) };
+      const notes = [], newAct = detectAct(t);
+      if (newAct) notes.push(`切換動作為 ${newAct}`);
+      if (/手腳.*大|動大|幅度大|劇烈/.test(t)) { amps.limb = Math.min(2.4, +(amps.limb + 0.5).toFixed(1)); notes.push("增大手腳幅度"); }
+      if (/手腳.*小|動小|幅度小/.test(t)) { amps.limb = Math.max(0.2, +(amps.limb - 0.4).toFixed(1)); notes.push("減小手腳幅度"); }
+      if (/嘴.*大|叫大聲|張大/.test(t)) { amps.mouth = Math.min(2.4, +(amps.mouth + 0.6).toFixed(1)); notes.push("加大嘴部張合"); }
+      if (/閉嘴|嘴.*小/.test(t)) { amps.mouth = 0; notes.push("關閉嘴部張合"); }
+      if (/呼吸.*大|喘/.test(t)) { amps.breath = Math.min(2.4, +(amps.breath + 0.5).toFixed(1)); notes.push("加強呼吸起伏"); }
+      if (/風大|衣.*動/.test(t)) { amps.cloth = Math.min(2.4, +(amps.cloth + 0.6).toFixed(1)); notes.push("增強衣髮風力"); }
+      const subM = t.match(/字幕(?:改成|設為|寫)?[：:「"]?([^，,。\n」"]+)[」"]?/);
+      if (subM) notes.push(`字幕改為「${subM[1]}」`);
+      if (totalDur) notes.push(`片長設為 ${formatTimecode(totalDur)}`);
+      return {
+        _brainName: "本機骨骼導演",
+        reply: notes.length ? `已即時套用骨骼與時間軸調整：${notes.join("、")}。` : "已套用微調。",
+        set_total_duration: totalDur,
+        ops: [{ op: "update_current", actionMode: newAct || undefined, amps, subtitle: subM ? subM[1] : undefined, redraw: false }]
+      };
+    }
+
+    if (hasScenes && !asksAdd && /重畫|這幕|背景|換成|改成/.test(t) && !/分[2345]幕/.test(t)) {
+      const mergedZh = `${animState.currentPromptZh || ""}，${t}`.replace(/^，/, "");
+      const en = await compileAccurateVisualPrompt(mergedZh, styleHint, false);
+      return {
+        _brainName: "本機骨骼導演",
+        reply: `已保留骨骼設定，正在根據「${t}」重繪本幕畫面。`,
+        set_total_duration: totalDur,
+        ops: [{ op: "update_current", actionMode: detectAct(t) || undefined, redraw: true, prompt_zh: mergedZh, prompt_en: en }]
+      };
+    }
+
+    const lines = t.split("\n").map(x => x.trim()).filter(Boolean);
+    const multiMatch = t.match(/分([234])幕/);
+    let sceneTexts = lines;
+    if (lines.length === 1 && multiMatch) {
+      const n = +multiMatch[1], base = t.replace(/分[234]幕/g, "").trim();
+      sceneTexts = ["開場全景與登場", "核心動作展開", "特寫張力高潮", "尾聲遠景收勢"].slice(0, n).map(sf => `${base}（${sf}）`);
+    }
+    const scenes = [];
+    for (let i = 0; i < sceneTexts.length; i++) {
+      const zh = sceneTexts[i].replace(/^新增一幕|^加一幕|^再加一幕/, "").trim() || t;
+      scenes.push({
+        title: `第 ${asksAdd ? animState.sceneCount + i + 1 : i + 1} 幕`,
+        prompt_zh: zh, prompt_en: await compileAccurateVisualPrompt(zh, styleHint, false),
+        actionMode: detectAct(zh) || "idle", subtitle: "",
+        amps: { limb: 1.3, mouth: 1.2, breath: 1.0, cloth: 1.1 }
+      });
+    }
+    return {
+      _brainName: "本機骨骼導演",
+      reply: asksAdd ? `正在新增 ${scenes.length} 幕分鏡並綁定 14×14 骨骼動作。` : `已建立 ${scenes.length} 幕骨骼動畫分鏡並串聯至時間軸。`,
+      set_total_duration: totalDur,
+      ops: [{ op: "create_scenes", replace: !asksAdd && !hasScenes, scenes }]
+    };
+  }
+
+  return { handlePosterChat, handleAnimChat };
+})();
+
+/* =====================================================================
+   中文 OCR 抓字與背景修補引擎
+   ===================================================================== */
+const OCRLayoutEngine = (() => {
+  let workerProm = null;
+  function getWorker(onProgress) {
+    if (!workerProm) {
+      workerProm = Tesseract.createWorker("chi_tra+eng", 1, {
+        logger: m => { if (m.status === "recognizing text" && onProgress) onProgress(m.progress || 0); }
+      }).catch(e => { workerProm = null; throw e; });
+    }
+    return workerProm;
+  }
+  const lum = (r, g, b) => r * 0.299 + g * 0.587 + b * 0.114;
+  const rgbHex = (r, g, b) => "#" + [r, g, b].map(x => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0")).join("");
+
+  function sampleColors(ctx, imgW, imgH, bbox) {
+    const x0 = Math.max(0, Math.floor(bbox.x0)), y0 = Math.max(0, Math.floor(bbox.y0));
+    const w = Math.min(imgW - x0, Math.max(4, Math.ceil(bbox.x1 - bbox.x0)));
+    const h = Math.min(imgH - y0, Math.max(4, Math.ceil(bbox.y1 - bbox.y0)));
+    const data = ctx.getImageData(x0, y0, w, h).data, pixels = [];
+    for (let i = 0; i < data.length; i += 4) pixels.push({ r: data[i], g: data[i + 1], b: data[i + 2], l: lum(data[i], data[i + 1], data[i + 2]) });
+    pixels.sort((a, b) => a.l - b.l);
+    const isDarkBg = pixels[Math.floor(pixels.length * 0.55)].l < 110;
+    const bgSlice = isDarkBg ? pixels.slice(0, Math.max(1, Math.floor(pixels.length * 0.4))) : pixels.slice(Math.floor(pixels.length * 0.6));
+    const fgSlice = isDarkBg ? pixels.slice(Math.floor(pixels.length * 0.85)) : pixels.slice(0, Math.max(1, Math.floor(pixels.length * 0.15)));
+    const avg = arr => { let r = 0, g = 0, b = 0; arr.forEach(p => { r += p.r; g += p.g; b += p.b; }); const n = arr.length || 1; return [r / n, g / n, b / n]; };
+    let [bgR, bgG, bgB] = avg(bgSlice), [fgR, fgG, fgB] = avg(fgSlice);
+    const bgLum = lum(bgR, bgG, bgB);
+    if (Math.abs(lum(fgR, fgG, fgB) - bgLum) < 60) {
+      if (isDarkBg) { fgR = 244; fgG = 236; fgB = 216; } else { fgR = 30; fgG = 45; fgB = 36; }
+    }
+    return { fgColor: rgbHex(fgR, fgG, fgB), bgRGB: [bgR, bgG, bgB], isDarkBg, bgLum };
+  }
+
+  function eraseTextWithGrain(sourceCanvas, lines) {
+    const out = document.createElement("canvas"); out.width = sourceCanvas.width; out.height = sourceCanvas.height;
+    const ctx = out.getContext("2d"); ctx.drawImage(sourceCanvas, 0, 0);
+    lines.forEach(ln => {
+      const pad = Math.max(3, Math.round(ln.height * 0.06));
+      const x0 = Math.max(0, Math.floor(ln.x - pad)), y0 = Math.max(0, Math.floor(ln.y - pad));
+      const w = Math.min(out.width - x0, Math.ceil(ln.width + pad * 2)), h = Math.min(out.height - y0, Math.ceil(ln.height + pad * 2));
+      if (w <= 2 || h <= 2) return;
+      const imgData = ctx.getImageData(x0, y0, w, h), d = imgData.data, mask = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i++) {
+        const l = lum(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]);
+        if (ln.isDarkBg ? (l > ln.bgLum + 26) : (l < ln.bgLum - 26)) mask[i] = 1;
+      }
+      const [baseR, baseG, baseB] = ln.bgRGB || [232, 223, 200];
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x; if (!mask[i]) continue;
+          const grain = ((x * 37 + y * 17) % 9) - 4;
+          d[i * 4] = Math.max(0, Math.min(255, baseR + grain));
+          d[i * 4 + 1] = Math.max(0, Math.min(255, baseG + grain));
+          d[i * 4 + 2] = Math.max(0, Math.min(255, baseB + grain));
+        }
+      }
+      ctx.putImageData(imgData, x0, y0);
+    });
+    return out.toDataURL("image/jpeg", 0.94);
+  }
+
+  async function analyze(blobOrUrl, onProgress) {
+    const img = await new Promise((res, rej) => {
+      const im = new Image(); im.crossOrigin = "anonymous"; im.onload = () => res(im); im.onerror = rej;
+      im.src = typeof blobOrUrl === "string" ? blobOrUrl : URL.createObjectURL(blobOrUrl);
+    });
+    const cv = document.createElement("canvas"), W = img.naturalWidth || img.width, H = img.naturalHeight || img.height;
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext("2d"); ctx.drawImage(img, 0, 0);
+    const worker = await getWorker(onProgress);
+    const scale = Math.min(1, 1100 / Math.max(W, H));
+    const sc = document.createElement("canvas"); sc.width = Math.round(W * scale); sc.height = Math.round(H * scale);
+    sc.getContext("2d").drawImage(cv, 0, 0, sc.width, sc.height);
+    const ret = await worker.recognize(sc);
+    const lines = (ret?.data?.lines || []).map(ln => {
+      const txt = (ln.text || "").replace(/\s+/g, " ").trim();
+      const x0 = ln.bbox.x0 / scale, y0 = ln.bbox.y0 / scale, x1 = ln.bbox.x1 / scale, y1 = ln.bbox.y1 / scale;
+      const w = x1 - x0, h = y1 - y0;
+      if (!txt || h < H * 0.015 || w < 12 || ln.confidence < 45) return null;
+      const col = sampleColors(ctx, W, H, { x0, y0, x1, y1 });
+      const cx = (x0 + x1) / 2;
+      return {
+        text: txt, x: x0, y: y0, width: w, height: h,
+        relX: x0 / W, relY: y0 / H, relW: w / W, relH: h / H,
+        relCenterX: cx / W, relCenterY: (y0 + y1) / 2 / H,
+        align: Math.abs(cx - W / 2) < W * 0.14 ? "center" : "left",
+        fgColor: col.fgColor, bgRGB: col.bgRGB, isDarkBg: col.isDarkBg, bgLum: col.bgLum,
+        isBold: (h / H) > 0.038, fontFamily: "Noto Sans TC"
+      };
+    }).filter(Boolean);
+    return { width: W, height: H, lines, cleanedDataUrl: lines.length ? eraseTextWithGrain(cv, lines) : cv.toDataURL("image/jpeg", 0.94) };
+  }
+  return { analyze };
+})();
+
+document.querySelectorAll(".close-drawer-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".side").forEach(s => s.classList.remove("mobile-open"));
+    document.querySelectorAll(".mobile-nav button").forEach(b => b.classList.toggle("on", b.dataset.pmnav === "close" || b.dataset.amnav === "close"));
+  };
+});
+</script>
